@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="be">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SpeakUp — размоўная англійская</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🗣️</text></svg>">
+  <link rel="stylesheet" href="style.css">
+  <link rel="manifest" href="manifest.webmanifest">
+  <meta name="theme-color" content="#3b5bdb">
+  <link rel="apple-touch-icon" href="icon-192.png">
+</head>
+<body>
+  <header class="topbar">
+    <button class="brand" data-go="home">🗣️ SpeakUp</button>
+    <nav>
+      <button data-go="home">Урокі</button>
+      <button data-go="notebook">Сшытак</button>
+      <button data-go="history">Гісторыя</button>
+    </nav>
+    <span id="modeBadge" class="badge"></span>
+  </header>
+
+  <!-- HOME -->
+  <main id="view-home" class="view">
+    <section class="stats" id="stats"></section>
+
+    <section class="card">
+      <h2>Налады</h2>
+      <div class="grid">
+        <label>Узровень
+          <select id="level">
+            <option value="A2">A2 — Elementary</option>
+            <option value="B1" selected>B1 — Intermediate</option>
+            <option value="B2">B2 — Upper-Intermediate</option>
+            <option value="C1">C1 — Advanced</option>
+          </select>
+        </label>
+        <label>Тлумачэнні на мове
+          <select id="explainLang">
+            <option value="be">Беларуская</option>
+            <option value="ru">Русский</option>
+            <option value="uk">Українська</option>
+            <option value="pl">Polski</option>
+            <option value="en">Simple English</option>
+          </select>
+        </label>
+        <label>Голас тутара
+          <select id="voice"></select>
+        </label>
+        <label>Хуткасць маўлення <span id="rateVal"></span>
+          <input type="range" id="rate" min="0.6" max="1.3" step="0.05" value="0.95">
+        </label>
+        <label class="check"><input type="checkbox" id="autoSpeak" checked> Агучваць адказы</label>
+        <label class="check"><input type="checkbox" id="showTutorText" checked> Паказваць тэкст тутара</label>
+      </div>
+      <button class="link" id="testVoice">▶ Праверыць голас</button>
+    </section>
+
+    <section class="card hidden" id="apiCard">
+      <h2>Claude API</h2>
+      <div class="grid">
+        <label>API-ключ (захоўваецца толькі на гэтай прыладзе)
+          <span class="keyrow"><input id="apiKey" type="password" placeholder="sk-ant-…" autocomplete="off" spellcheck="false"><button class="secondary small" id="toggleKey" type="button">👁</button></span>
+        </label>
+        <label>Мадэль
+          <select id="model">
+            <option value="claude-opus-5-5">Opus 5.5 — лепшы фідбэк</option>
+            <option value="claude-sonnet-5-5">Sonnet 5.5 — танней</option>
+            <option value="claude-haiku-5-5">Haiku 5.5 — самая танная і хуткая</option>
+          </select>
+        </label>
+      </div>
+      <p class="muted">Ключ можна стварыць на platform.claude.com → API Keys. Парада: зрабіце асобны ключ для гэтай апкі і пастаўце ліміт выдаткаў.</p>
+    </section>
+
+    <section>
+      <h2>Абярыце сітуацыю</h2>
+      <div class="scenarios" id="scenarios"></div>
+      <div class="card custom">
+        <label>Або свая тэма
+          <input id="customTopic" placeholder="напр. my favourite TV show, planning a trip to Japan…" maxlength="300">
+        </label>
+        <button class="primary" id="startCustom">Пачаць размову</button>
+      </div>
+    </section>
+  </main>
+
+  <!-- LESSON -->
+  <main id="view-lesson" class="view hidden">
+    <div class="lesson-head">
+      <div>
+        <div class="lesson-title" id="lessonTitle"></div>
+        <div class="muted" id="lessonMeta"></div>
+      </div>
+      <div class="lesson-actions">
+        <span class="timer" id="timer">00:00</span>
+        <button class="secondary" id="endLesson">Скончыць і атрымаць разбор</button>
+      </div>
+    </div>
+
+    <div class="chat" id="chat"></div>
+
+    <div class="composer">
+      <div class="interim" id="interim"></div>
+      <div class="composer-row">
+        <button class="mic" id="micBtn" title="Націсніце, гаварыце, націсніце зноў, каб адправіць (або прабел)">🎤</button>
+        <input id="textInput" placeholder="Гаварыце ў мікрафон або пішыце тут…" autocomplete="off">
+        <button class="primary" id="sendBtn">Адправіць</button>
+      </div>
+      <div class="hint muted" id="micHint">Прабел — пачаць/скончыць запіс. Enter — адправіць тэкст.</div>
+    </div>
+  </main>
+
+  <!-- SUMMARY -->
+  <main id="view-summary" class="view hidden">
+    <div id="summaryBody"></div>
+    <div class="row">
+      <button class="primary" data-go="home">Да ўрокаў</button>
+      <button class="secondary" data-go="notebook">Адкрыць сшытак</button>
+    </div>
+  </main>
+
+  <!-- NOTEBOOK -->
+  <main id="view-notebook" class="view hidden">
+    <h2>Мой сшытак</h2>
+    <div class="tabs">
+      <button class="tab active" data-tab="words">Словы і фразы</button>
+      <button class="tab" data-tab="mistakes">Памылкі</button>
+      <button class="tab" data-tab="drill">Трэніроўка</button>
+    </div>
+    <div id="notebookBody"></div>
+  </main>
+
+  <!-- HISTORY -->
+  <main id="view-history" class="view hidden">
+    <h2>Гісторыя ўрокаў</h2>
+    <div id="historyBody"></div>
+  </main>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="claude-direct.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
