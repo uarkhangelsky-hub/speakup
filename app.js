@@ -29,7 +29,7 @@ const store = {
   },
 };
 let settings = Object.assign(
-  { level: "B1", explainLang: "be", voice: "", rate: 0.95, autoSpeak: true, showTutorText: true, apiKey: "", model: "claude-opus-5-5" },
+  { level: "B1", explainLang: "be", voice: "", rate: 0.95, autoSpeak: true, showTutorText: true, apiKey: "", model: "claude-opus-5-5", pauseSec: 3 },
   store.get("settings", {}),
 );
 
@@ -115,51 +115,123 @@ function speak(text, { rate } = {}) {
 
 // ---------- speech recognition ----------
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-// Chrome on Android handles continuous recognition badly (duplicated text, random stops),
-// so there one tap = one utterance, sent automatically when you stop talking.
+// Chrome on Android ends recognition after a very short silence and handles continuous mode badly,
+// so there we run one utterance at a time and silently restart it until the learner has been
+// quiet for settings.pauseSec seconds. Tapping the mic sends immediately.
 const IS_ANDROID = /Android/i.test(navigator.userAgent);
-let rec = null, recording = false, finalText = "", recMode = null; // recMode: "chat" | {onResult}
+const FIRST_WORD_WAIT_MS = 15000; // time to think before saying anything at all
+let rec = null, recording = false;
+let chat = null; // active chat dictation: { committed, lastHeard, startedAt, done, send, finalized, timer }
 
-function startRecognition(mode) {
+function pauseMs() { return Math.max(1, Number(settings.pauseSec) || 3) * 1000; }
+
+function startChatListening() {
   if (!SR) { toast("Распазнаванне маўлення не падтрымліваецца. Выкарыстоўвайце Chrome або Edge."); return; }
   if (recording) return;
   speechSynthesis.cancel();
-  rec = new SR();
-  rec.lang = "en-US";
-  rec.interimResults = true;
-  rec.continuous = mode === "chat" && !IS_ANDROID;
-  finalText = "";
-  recMode = mode;
-  rec.onresult = (e) => {
+  chat = { committed: "", pending: "", lastHeard: 0, startedAt: Date.now(), done: false, send: false, finalized: false };
+  recording = true;
+  $("#micBtn").classList.add("rec");
+  $("#interim").textContent = "🎙 Слухаю…";
+  chat.timer = setInterval(checkChatPause, 200);
+  openChatRec(chat);
+}
+
+function openChatRec(c) {
+  const r = new SR();
+  r.lang = "en-US";
+  r.interimResults = true;
+  r.continuous = !IS_ANDROID;
+  let sessionFinal = "";
+  r.onresult = (e) => {
     let interim = "";
     for (let i = e.resultIndex; i < e.results.length; i++) {
-      const r = e.results[i];
-      if (r.isFinal) finalText += r[0].transcript + " ";
-      else interim += r[0].transcript;
+      const res = e.results[i];
+      if (res.isFinal) sessionFinal += res[0].transcript + " ";
+      else interim += res[0].transcript;
     }
-    if (recMode === "chat") $("#interim").textContent = (finalText + interim).trim();
+    c.pending = sessionFinal + interim;
+    c.lastHeard = Date.now();
+    if (!c.done) $("#interim").textContent = (c.committed + c.pending).trim();
   };
-  rec.onerror = (e) => {
-    if (e.error === "not-allowed") toast("Няма доступу да мікрафона — дазвольце яго ў браўзеры.");
-    else if (e.error === "no-speech") toast("Нічога не пачута. Паспрабуйце яшчэ раз.");
-    else if (e.error !== "aborted") toast("Памылка мікрафона: " + e.error);
+  r.onerror = (e) => {
+    if (e.error === "not-allowed" || e.error === "service-not-allowed") {
+      toast("Няма доступу да мікрафона — дазвольце яго ў браўзеры.");
+      finishChat(c, false);
+    } else if (e.error !== "no-speech" && e.error !== "aborted") toast("Памылка мікрафона: " + e.error);
   };
-  rec.onend = () => {
-    const mode = recMode;
-    recording = false;
-    $("#micBtn").classList.remove("rec");
-    const text = finalText.trim();
-    if (mode === "chat") {
-      $("#interim").textContent = "";
-      if (text) sendUser(text);
-    } else if (mode && mode.onResult) mode.onResult(text);
-    recMode = null;
+  r.onend = () => {
+    // Keep only what this instance recognised as final; an unfinished interim survives in c.pending.
+    c.committed += sessionFinal;
+    c.pending = c.pending.slice(sessionFinal.length);
+    if (c.done) return finalizeChat(c);
+    try { openChatRec(c); } // learner is still within the pause window: keep listening
+    catch { finishChat(c, c.lastHeard > 0); finalizeChat(c); }
   };
-  rec.start();
-  recording = true;
-  if (mode === "chat") $("#micBtn").classList.add("rec");
+  rec = r;
+  r.start();
 }
-function stopRecognition() { if (rec && recording) rec.stop(); }
+
+function checkChatPause() {
+  const c = chat;
+  if (!c || c.done) return;
+  const now = Date.now();
+  if (c.lastHeard) {
+    const left = pauseMs() - (now - c.lastHeard);
+    if (left <= 0) return finishChat(c, true);
+    if (left < pauseMs() - 600) $("#interim").textContent = `${(c.committed + c.pending).trim()}  ⏳ ${Math.ceil(left / 1000)} с`;
+  } else if (now - c.startedAt >= FIRST_WORD_WAIT_MS) {
+    toast("Нічога не пачута. Націсніце 🎤, калі будзеце гатовыя.");
+    finishChat(c, false);
+  }
+}
+
+// Stop listening; the text is sent from finalizeChat once the recogniser has flushed its last result.
+function finishChat(c, send) {
+  if (!c || c.done) return;
+  c.done = true;
+  c.send = send;
+  clearInterval(c.timer);
+  try { rec?.stop(); } catch { /* already stopped */ }
+  setTimeout(() => finalizeChat(c), 1500); // safety net if onend never fires
+}
+
+function finalizeChat(c) {
+  if (c.finalized) return;
+  c.finalized = true;
+  if (chat === c) chat = null;
+  recording = false;
+  $("#micBtn").classList.remove("rec");
+  $("#interim").textContent = "";
+  const text = (c.committed + c.pending).replace(/\s+/g, " ").trim();
+  if (c.send && text) sendUser(text);
+}
+
+// Single-shot recognition for "repeat after me": returns what was heard.
+function listenOnce(onResult) {
+  if (!SR || recording) return;
+  speechSynthesis.cancel();
+  const r = new SR();
+  r.lang = "en-US";
+  r.interimResults = false;
+  r.continuous = false;
+  let heard = "";
+  r.onresult = (e) => { for (let i = e.resultIndex; i < e.results.length; i++) if (e.results[i].isFinal) heard += e.results[i][0].transcript + " "; };
+  r.onerror = (e) => { if (e.error === "not-allowed") toast("Няма доступу да мікрафона — дазвольце яго ў браўзеры."); };
+  r.onend = () => { recording = false; onResult(heard.trim()); };
+  rec = r;
+  recording = true;
+  r.start();
+}
+
+function toggleChatMic() {
+  if (chat) finishChat(chat, true);        // tap while listening = send now
+  else if (!recording && !lesson?.busy) startChatListening();
+}
+function stopRecognition() {
+  if (chat) finishChat(chat, false);
+  else if (rec && recording) rec.stop();
+}
 
 // ---------- HOME ----------
 function renderHome() {
@@ -179,6 +251,8 @@ function renderHome() {
   $("#rateVal").textContent = "×" + Number(settings.rate).toFixed(2);
   $("#autoSpeak").checked = settings.autoSpeak;
   $("#showTutorText").checked = settings.showTutorText;
+  $("#pause").value = settings.pauseSec ?? 3;
+  $("#pauseVal").textContent = `${settings.pauseSec ?? 3} с`;
   $("#apiKey").value = settings.apiKey || "";
   $("#model").value = settings.model || "claude-opus-5-5";
   $("#apiCard").classList.toggle("hidden", !booted || backend !== "direct");
@@ -195,15 +269,18 @@ function saveSettings() {
   settings = {
     level: $("#level").value, explainLang: $("#explainLang").value, voice: $("#voice").value,
     rate: Number($("#rate").value), autoSpeak: $("#autoSpeak").checked, showTutorText: $("#showTutorText").checked,
-    apiKey: $("#apiKey").value.trim(), model: $("#model").value,
+    apiKey: $("#apiKey").value.trim(), model: $("#model").value, pauseSec: Number($("#pause").value),
   };
   store.set("settings", settings);
   $("#rateVal").textContent = "×" + settings.rate.toFixed(2);
+  $("#pauseVal").textContent = `${settings.pauseSec} с`;
 }
 ["#level", "#explainLang", "#voice", "#rate", "#autoSpeak", "#showTutorText"].forEach((s) => $(s).addEventListener("change", saveSettings));
 ["#apiKey", "#model"].forEach((s) => $(s).addEventListener("change", () => { saveSettings(); configureDirect(); updateBadge(); }));
 $("#toggleKey").addEventListener("click", () => { const i = $("#apiKey"); i.type = i.type === "password" ? "text" : "password"; });
 $("#rate").addEventListener("input", saveSettings);
+$("#pause").addEventListener("input", saveSettings);
+$("#pause").addEventListener("change", saveSettings);
 $("#testVoice").addEventListener("click", () => speak("Hi! I'm your English speaking partner. Ready to practise?"));
 $("#scenarios").addEventListener("click", (e) => {
   const b = e.target.closest("[data-scenario]");
@@ -226,9 +303,7 @@ async function startLesson(scenario, topic = "") {
   $("#textInput").value = "";
   $("#micBtn").disabled = !SR;
   $("#micHint").textContent = SR
-    ? (IS_ANDROID
-      ? "Націсніце 🎤 і гаварыце — калі замоўкнеце, адказ адправіцца сам."
-      : "Націсніце 🎤 (або прабел), гаварыце, націсніце зноў — і адказ адправіцца. Enter — адправіць тэкст.")
+    ? `Націсніце 🎤 і гаварыце. Адказ адправіцца пасля паўзы ${settings.pauseSec} с (змяняецца ў наладах) або калі націснеце 🎤 яшчэ раз.`
     : "Ваш браўзер не распазнае маўленне — пішыце тэкстам або адкрыйце ў Chrome/Edge.";
   go("lesson");
   clearInterval(timerId);
@@ -398,8 +473,7 @@ function repeatAfter(target, resultEl) {
   if (!SR) { toast("Распазнаванне маўлення недаступнае ў гэтым браўзеры."); return; }
   if (!target || recording || lesson?.busy) return;
   resultEl.innerHTML = `<span class="muted">🎙 Слухаю… скажыце фразу</span>`;
-  startRecognition({
-    onResult(heard) {
+  listenOnce((heard) => {
       if (!heard) { resultEl.innerHTML = `<span class="muted">Нічога не пачута — паспрабуйце яшчэ.</span>`; return; }
       const norm = (w) => w.toLowerCase().replace(/[^\p{L}\p{N}']/gu, "");
       const heardSet = heard.split(/\s+/).map(norm);
@@ -413,13 +487,12 @@ function repeatAfter(target, resultEl) {
       }).join(" ");
       const pct = Math.round((ok / words.length) * 100);
       resultEl.innerHTML = `<div>${html}</div><div class="muted">Пачута: «${esc(heard)}» · супадзенне ${pct}%${pct < 100 ? " — падкрэсленыя словы варта прамовіць выразней" : " 🎉"}</div>`;
-    },
   });
 }
 
 $("#micBtn").addEventListener("click", (e) => {
   e.currentTarget.blur(); // otherwise Space would also "click" the focused button and toggle twice
-  recording ? stopRecognition() : startRecognition("chat");
+  toggleChatMic();
 });
 $("#sendBtn").addEventListener("click", () => sendUser($("#textInput").value));
 $("#textInput").addEventListener("keydown", (e) => { if (e.key === "Enter") sendUser($("#textInput").value); });
@@ -428,8 +501,7 @@ document.addEventListener("keydown", (e) => {
   if (document.activeElement === $("#textInput")) return;
   e.preventDefault();
   if (e.repeat) return;
-  if (recording) stopRecognition();
-  else if (!lesson?.busy && SR) startRecognition("chat");
+  toggleChatMic();
 });
 
 $("#endLesson").addEventListener("click", async () => {
