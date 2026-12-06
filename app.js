@@ -20,6 +20,8 @@ const SCENARIOS = [
 ];
 const scenarioById = (id) => SCENARIOS.find((s) => s.id === id);
 
+const APP_VERSION = "5 · 06.12.2026";
+
 // ---------- storage ----------
 const store = {
   get(key, def) { try { return JSON.parse(localStorage.getItem("speakup." + key)) ?? def; } catch { return def; } },
@@ -126,16 +128,32 @@ let chat = null; // active chat dictation: { committed, lastHeard, startedAt, do
 
 function pauseMs() { return Math.max(1, Number(settings.pauseSec) || 3) * 1000; }
 
-function startChatListening() {
+function startChatListening(auto = false) {
   if (!SR) { toast("Распазнаванне маўлення не падтрымліваецца. Выкарыстоўвайце Chrome або Edge."); return; }
   if (recording) return;
   speechSynthesis.cancel();
-  chat = { committed: "", pending: "", lastHeard: 0, startedAt: Date.now(), done: false, send: false, finalized: false };
+  $("#micBtn").classList.remove("nudge");
+  const c = chat = { committed: "", pending: "", lastHeard: 0, startedAt: Date.now(), done: false, send: false, finalized: false, auto };
   recording = true;
   $("#micBtn").classList.add("rec");
-  $("#interim").textContent = "🎙 Слухаю…";
-  chat.timer = setInterval(checkChatPause, 200);
-  openChatRec(chat);
+  $("#interim").textContent = auto ? "🎙 Слухаю… (уключыўся сам)" : "🎙 Слухаю…";
+  c.timer = setInterval(checkChatPause, 200);
+  try {
+    openChatRec(c);
+  } catch (err) {
+    clearInterval(c.timer);
+    c.done = true;
+    finalizeChat(c);
+    autoListenFailed(auto, err && (err.name || err.message));
+  }
+}
+
+// When the phone refuses to open the mic without a tap, say so and point at the button.
+function autoListenFailed(auto, code) {
+  $("#micBtn").classList.add("nudge");
+  toast(auto
+    ? `Тэлефон не дазволіў уключыць мікрафон без націску (${code || "?"}). Націсніце 🎤.`
+    : `Мікрафон не ўключыўся (${code || "?"}).`, 7000);
 }
 
 function openChatRec(c) {
@@ -161,7 +179,8 @@ function openChatRec(c) {
   };
   r.onerror = (e) => {
     if (e.error === "not-allowed" || e.error === "service-not-allowed") {
-      toast("Няма доступу да мікрафона — дазвольце яго ў браўзеры.");
+      if (c.auto && !c.lastHeard) autoListenFailed(true, e.error);
+      else toast("Няма доступу да мікрафона — дазвольце яго ў браўзеры.");
       finishChat(c, false);
     } else if (e.error !== "no-speech" && e.error !== "aborted" && !c.errorShown) {
       c.errorShown = true;
@@ -325,9 +344,10 @@ function renderHome() {
   $("#rateVal").textContent = "×" + Number(settings.rate).toFixed(2);
   $("#autoSpeak").checked = settings.autoSpeak;
   $("#showTutorText").checked = settings.showTutorText;
-  $("#handsFree").checked = settings.handsFree !== false;
-  $("#pause").value = settings.pauseSec ?? 3;
-  $("#pauseVal").textContent = `${settings.pauseSec ?? 3} с`;
+  if ($("#handsFree")) $("#handsFree").checked = settings.handsFree !== false;
+  if ($("#appVersion")) $("#appVersion").textContent = "Версія " + APP_VERSION;
+  if ($("#pause")) $("#pause").value = settings.pauseSec ?? 3;
+  if ($("#pauseVal")) $("#pauseVal").textContent = `${settings.pauseSec ?? 3} с`;
   $("#apiKey").value = settings.apiKey || "";
   $("#model").value = settings.model || "claude-opus-5-5";
   $("#apiCard").classList.toggle("hidden", !booted || backend !== "direct");
@@ -344,18 +364,18 @@ function saveSettings() {
   settings = {
     level: $("#level").value, explainLang: $("#explainLang").value, voice: $("#voice").value,
     rate: Number($("#rate").value), autoSpeak: $("#autoSpeak").checked, showTutorText: $("#showTutorText").checked,
-    apiKey: $("#apiKey").value.trim(), model: $("#model").value, pauseSec: Number($("#pause").value), handsFree: $("#handsFree").checked,
+    apiKey: $("#apiKey").value.trim(), model: $("#model").value, pauseSec: Number($("#pause")?.value || settings.pauseSec || 3), handsFree: $("#handsFree") ? $("#handsFree").checked : settings.handsFree !== false,
   };
   store.set("settings", settings);
   $("#rateVal").textContent = "×" + settings.rate.toFixed(2);
-  $("#pauseVal").textContent = `${settings.pauseSec} с`;
+  if ($("#pauseVal")) $("#pauseVal").textContent = `${settings.pauseSec} с`;
 }
-["#level", "#explainLang", "#voice", "#rate", "#autoSpeak", "#showTutorText", "#handsFree"].forEach((s) => $(s).addEventListener("change", saveSettings));
+["#level", "#explainLang", "#voice", "#rate", "#autoSpeak", "#showTutorText", "#handsFree"].forEach((s) => $(s)?.addEventListener("change", saveSettings));
 ["#apiKey", "#model"].forEach((s) => $(s).addEventListener("change", () => { saveSettings(); configureDirect(); updateBadge(); }));
 $("#toggleKey").addEventListener("click", () => { const i = $("#apiKey"); i.type = i.type === "password" ? "text" : "password"; });
 $("#rate").addEventListener("input", saveSettings);
-$("#pause").addEventListener("input", saveSettings);
-$("#pause").addEventListener("change", saveSettings);
+$("#pause")?.addEventListener("input", saveSettings);
+$("#pause")?.addEventListener("change", saveSettings);
 $("#testVoice").addEventListener("click", () => speak("Hi! I'm your English speaking partner. Ready to practise?"));
 $("#scenarios").addEventListener("click", (e) => {
   const b = e.target.closest("[data-scenario]");
@@ -448,8 +468,11 @@ async function afterTutorReply(l, turnId, quickFix, reply) {
     await speak(reply);
   }
   await new Promise((r) => setTimeout(r, 150)); // let l.busy settle and the speaker go quiet
-  if (settings.handsFree && SR && !stale() && !l.busy && !recording && !document.hidden &&
-      !$("#view-lesson").classList.contains("hidden")) startChatListening();
+  if (!settings.handsFree || !SR) return;
+  const why = stale() ? "stale turn" : l.busy ? "busy" : recording ? "already recording" : document.hidden ? "page hidden"
+    : $("#view-lesson").classList.contains("hidden") ? "not in lesson" : "";
+  if (why) { console.info("hands-free skipped:", why); return; }
+  startChatListening(true);
 }
 
 function setBusy(b) {
@@ -460,7 +483,7 @@ function setBusy(b) {
 function sendUser(text) {
   text = text.trim();
   if (!text || !lesson || lesson.busy || lesson.ended) return;
-  $("#hintBox").classList.add("hidden");
+  $("#hintBox")?.classList.add("hidden");
   const msg = { role: "user", text };
   lesson.history.push(msg);
   addUserMessage(msg);
@@ -788,5 +811,9 @@ go("home");
 })();
 
 if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost")) {
+  const hadController = !!navigator.serviceWorker.controller;
   navigator.serviceWorker.register("sw.js").catch(() => {});
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (hadController && !lesson) location.reload();
+  });
 }

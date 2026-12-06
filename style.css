@@ -146,3 +146,5 @@ ins { color: var(--good); text-decoration: none; font-weight: 600; }
 .fb-more > summary::before { content: "▸ "; }
 .fb-more[open] > summary::before { content: "▾ "; }
 .hintbox { background: var(--warn-soft); border-radius: 12px; padding: 8px 12px; margin-bottom: 6px; font-size: 1.05rem; }
+.mic.nudge { animation: nudge 1s infinite; }
+@keyframes nudge { 0%,100% { box-shadow: 0 0 0 0 rgba(59,91,219,.6); } 50% { box-shadow: 0 0 0 12px rgba(59,91,219,0); } }
