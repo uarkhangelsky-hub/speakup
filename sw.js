@@ -1,5 +1,5 @@
 // Offline cache for the app shell. API calls (api.anthropic.com, /api/*) always go to the network.
-const VERSION = "speakup-v3";
+const VERSION = "speakup-v4";
 const SHELL = ["./", "index.html", "style.css", "app.js", "claude-direct.js", "manifest.webmanifest", "icon-192.png", "icon-512.png", "icon-512-maskable.png"];
 
 self.addEventListener("install", (e) => {

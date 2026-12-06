@@ -29,7 +29,7 @@ const store = {
   },
 };
 let settings = Object.assign(
-  { level: "B1", explainLang: "be", voice: "", rate: 0.95, autoSpeak: true, showTutorText: true, apiKey: "", model: "claude-opus-5-5", pauseSec: 3 },
+  { level: "B1", explainLang: "be", voice: "", rate: 0.95, autoSpeak: true, showTutorText: true, apiKey: "", model: "claude-opus-5-5", pauseSec: 3, handsFree: true },
   store.get("settings", {}),
 );
 
@@ -108,7 +108,8 @@ function speak(text, { rate } = {}) {
     const v = voices.find((x) => x.name === $("#voice").value);
     if (v) { u.voice = v; u.lang = v.lang; } else u.lang = "en-US";
     u.rate = rate ?? settings.rate;
-    u.onend = u.onerror = () => resolve();
+    const guard = setTimeout(resolve, 3000 + (text.length * 110) / u.rate); // Android may never fire onend
+    u.onend = u.onerror = () => { clearTimeout(guard); resolve(); };
     speechSynthesis.speak(u);
   });
 }
@@ -144,26 +145,36 @@ function openChatRec(c) {
   r.continuous = !IS_ANDROID;
   let sessionFinal = "";
   r.onresult = (e) => {
+    if (r.dead) return;
     let interim = "";
     for (let i = e.resultIndex; i < e.results.length; i++) {
       const res = e.results[i];
       if (res.isFinal) sessionFinal += res[0].transcript + " ";
       else interim += res[0].transcript;
     }
+    if (!(sessionFinal + interim).trim()) return; // noise: doesn't count as speech
     c.pending = sessionFinal + interim;
     c.lastHeard = Date.now();
-    if (!c.done) $("#interim").textContent = (c.committed + c.pending).trim();
+    if (c.done || c.hinting) return;
+    if (HINT_WORD.test(c.committed + c.pending)) { requestHint(c); return; }
+    $("#interim").textContent = (c.committed + c.pending).trim();
   };
   r.onerror = (e) => {
     if (e.error === "not-allowed" || e.error === "service-not-allowed") {
       toast("Няма доступу да мікрафона — дазвольце яго ў браўзеры.");
       finishChat(c, false);
-    } else if (e.error !== "no-speech" && e.error !== "aborted") toast("Памылка мікрафона: " + e.error);
+    } else if (e.error !== "no-speech" && e.error !== "aborted" && !c.errorShown) {
+      c.errorShown = true;
+      toast("Памылка мікрафона: " + e.error);
+    }
   };
   r.onend = () => {
+    if (r.dead) return;
+    r.dead = true;
     // Keep only what this instance recognised as final; an unfinished interim survives in c.pending.
     c.committed += sessionFinal;
     c.pending = c.pending.slice(sessionFinal.length);
+    if (c.suspended) { c.suspended = false; const resume = c.onSuspended; c.onSuspended = null; resume?.(); return; }
     if (c.done) return finalizeChat(c);
     try { openChatRec(c); } // learner is still within the pause window: keep listening
     catch { finishChat(c, c.lastHeard > 0); finalizeChat(c); }
@@ -174,7 +185,7 @@ function openChatRec(c) {
 
 function checkChatPause() {
   const c = chat;
-  if (!c || c.done) return;
+  if (!c || c.done || c.hinting) return;
   const now = Date.now();
   if (c.lastHeard) {
     const left = pauseMs() - (now - c.lastHeard);
@@ -184,6 +195,61 @@ function checkChatPause() {
     toast("Нічога не пачута. Націсніце 🎤, калі будзеце гатовыя.");
     finishChat(c, false);
   }
+}
+
+// Saying "prompt" mid-sentence asks for the word you can't remember.
+const HINT_WORD = /\bprompt\b[.!?,]*\s*$/i;
+// Remove the last spoken "prompt" (more words may have been recognised after it while stopping).
+function stripLastPrompt(text) {
+  const m = [...text.matchAll(/\bprompt\b[.!?,]*/gi)].pop();
+  return m ? text.slice(0, m.index) + text.slice(m.index + m[0].length) : text;
+}
+
+function suspendChatRec(c) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => { if (!done) { done = true; resolve(); } };
+    const r = rec;
+    c.suspended = true;
+    c.onSuspended = finish;
+    try { r?.stop(); } catch { finish(); }
+    setTimeout(() => {
+      if (done) return;
+      // onend never came: detach the old recogniser so its late events can't touch the text
+      if (r) r.dead = true;
+      c.suspended = false;
+      c.onSuspended = null;
+      c.committed += c.pending;
+      c.pending = "";
+      finish();
+    }, 1500);
+  });
+}
+
+async function requestHint(c) {
+  c.hinting = true;
+  await suspendChatRec(c);
+  if (c.done || !lesson) return; // finalizeChat strips the trigger word itself
+  const partial = stripLastPrompt(c.committed + c.pending).replace(/\s+/g, " ").trim();
+  c.committed = partial ? partial + " " : "";
+  c.pending = "";
+  $("#interim").textContent = partial;
+  const box = $("#hintBox");
+  box.classList.remove("hidden");
+  box.textContent = "💡 шукаю слова…";
+  try {
+    const h = await api("/api/hint", { ...payload(lesson), partial });
+    if (c.done) return;
+    box.innerHTML = `💡 <b>${esc(h.best)}</b>${h.meaning ? ` — ${esc(h.meaning)}` : ""}` +
+      (h.options?.length ? `<span class="muted"> · ${h.options.map(esc).join(" · ")}</span>` : "");
+    await speak(h.best, { rate: Math.min(settings.rate, 0.9) });
+  } catch (err) {
+    box.textContent = "💡 Падказка не атрымалася: " + err.message;
+  }
+  if (c.done) return;
+  c.hinting = false;
+  c.lastHeard = Date.now(); // the pause timer starts again after the hint
+  try { openChatRec(c); } catch { finishChat(c, true); }
 }
 
 // Stop listening; the text is sent from finalizeChat once the recogniser has flushed its last result.
@@ -203,8 +269,16 @@ function finalizeChat(c) {
   recording = false;
   $("#micBtn").classList.remove("rec");
   $("#interim").textContent = "";
-  const text = (c.committed + c.pending).replace(/\s+/g, " ").trim();
-  if (c.send && text) sendUser(text);
+  let text = (c.committed + c.pending).replace(/\s+/g, " ").trim();
+  if (c.hinting) text = stripLastPrompt(text).replace(/\s+/g, " ").trim();
+  if (!c.send || !text) return;
+  if (lesson && !lesson.ended && lesson.busy) {
+    // a typed message is still being answered: keep the dictation instead of losing it
+    $("#textInput").value = text;
+    toast("Тэкст з мікрафона ў полі ўводу — адпраўце яго пасля адказу.");
+    return;
+  }
+  sendUser(text);
 }
 
 // Single-shot recognition for "repeat after me": returns what was heard.
@@ -251,6 +325,7 @@ function renderHome() {
   $("#rateVal").textContent = "×" + Number(settings.rate).toFixed(2);
   $("#autoSpeak").checked = settings.autoSpeak;
   $("#showTutorText").checked = settings.showTutorText;
+  $("#handsFree").checked = settings.handsFree !== false;
   $("#pause").value = settings.pauseSec ?? 3;
   $("#pauseVal").textContent = `${settings.pauseSec ?? 3} с`;
   $("#apiKey").value = settings.apiKey || "";
@@ -269,13 +344,13 @@ function saveSettings() {
   settings = {
     level: $("#level").value, explainLang: $("#explainLang").value, voice: $("#voice").value,
     rate: Number($("#rate").value), autoSpeak: $("#autoSpeak").checked, showTutorText: $("#showTutorText").checked,
-    apiKey: $("#apiKey").value.trim(), model: $("#model").value, pauseSec: Number($("#pause").value),
+    apiKey: $("#apiKey").value.trim(), model: $("#model").value, pauseSec: Number($("#pause").value), handsFree: $("#handsFree").checked,
   };
   store.set("settings", settings);
   $("#rateVal").textContent = "×" + settings.rate.toFixed(2);
   $("#pauseVal").textContent = `${settings.pauseSec} с`;
 }
-["#level", "#explainLang", "#voice", "#rate", "#autoSpeak", "#showTutorText"].forEach((s) => $(s).addEventListener("change", saveSettings));
+["#level", "#explainLang", "#voice", "#rate", "#autoSpeak", "#showTutorText", "#handsFree"].forEach((s) => $(s).addEventListener("change", saveSettings));
 ["#apiKey", "#model"].forEach((s) => $(s).addEventListener("change", () => { saveSettings(); configureDirect(); updateBadge(); }));
 $("#toggleKey").addEventListener("click", () => { const i = $("#apiKey"); i.type = i.type === "password" ? "text" : "password"; });
 $("#rate").addEventListener("input", saveSettings);
@@ -303,7 +378,7 @@ async function startLesson(scenario, topic = "") {
   $("#textInput").value = "";
   $("#micBtn").disabled = !SR;
   $("#micHint").textContent = SR
-    ? `Націсніце 🎤 і гаварыце. Адказ адправіцца пасля паўзы ${settings.pauseSec} с (змяняецца ў наладах) або калі націснеце 🎤 яшчэ раз.`
+    ? `${settings.handsFree ? "Мікрафон уключаецца сам пасля адказу тутара." : "Націсніце 🎤 і гаварыце."} Адпраўка — пасля паўзы ${settings.pauseSec} с або націскам 🎤. Забылі слова — скажыце «prompt».`
     : "Ваш браўзер не распазнае маўленне — пішыце тэкстам або адкрыйце ў Chrome/Edge.";
   go("lesson");
   clearInterval(timerId);
@@ -330,6 +405,7 @@ function payload(l = lesson) {
 
 async function requestTurn() {
   const current = lesson;
+  const turnId = current.turnId = (current.turnId || 0) + 1;
   current.busy = true;
   setBusy(true);
   const typing = addTyping();
@@ -345,7 +421,7 @@ async function requestTurn() {
     }
     current.history.push({ role: "assistant", text: data.reply });
     addTutorMessage(data.reply);
-    if (settings.autoSpeak) speak(data.reply);
+    afterTutorReply(current, turnId, data.feedback?.quick_fix, data.reply);
   } catch (err) {
     typing.remove();
     // Roll back the unanswered learner message so the user can resend it.
@@ -362,6 +438,20 @@ async function requestTurn() {
   }
 }
 
+// Read the short correction (if any) and the reply aloud, then start listening again (hands-free).
+async function afterTutorReply(l, turnId, quickFix, reply) {
+  const quick = (quickFix || "").trim();
+  const stale = () => lesson !== l || l.ended || l.turnId !== turnId; // a newer turn took over
+  if (settings.autoSpeak) {
+    if (quick) await speak(quick + ".", { rate: Math.min(settings.rate, 0.9) });
+    if (stale() || recording) return;
+    await speak(reply);
+  }
+  await new Promise((r) => setTimeout(r, 150)); // let l.busy settle and the speaker go quiet
+  if (settings.handsFree && SR && !stale() && !l.busy && !recording && !document.hidden &&
+      !$("#view-lesson").classList.contains("hidden")) startChatListening();
+}
+
 function setBusy(b) {
   $("#sendBtn").disabled = b;
   $("#micBtn").disabled = b || !SR;
@@ -370,6 +460,7 @@ function setBusy(b) {
 function sendUser(text) {
   text = text.trim();
   if (!text || !lesson || lesson.busy || lesson.ended) return;
+  $("#hintBox").classList.add("hidden");
   const msg = { role: "user", text };
   lesson.history.push(msg);
   addUserMessage(msg);
@@ -434,6 +525,13 @@ function renderFeedback(msg) {
   const f = msg.feedback;
   const slot = msg.el?.querySelector(".fb-slot");
   if (!slot || !f) return;
+  const quick = (f.quick_fix || "").trim();
+  if (quick) {
+    const q = document.createElement("div");
+    q.className = "quickfix";
+    q.textContent = "✏️ " + quick;
+    slot.appendChild(q);
+  }
   const box = document.createElement("div");
   const natural = f.natural_version && f.natural_version.trim();
   const sameAsSaid = natural && natural.toLowerCase().replace(/[^\p{L}\p{N} ]/gu, "") === msg.text.toLowerCase().replace(/[^\p{L}\p{N} ]/gu, "");
@@ -465,7 +563,14 @@ function renderFeedback(msg) {
     box.appendChild(tools);
     box.appendChild(result);
   }
-  slot.appendChild(box);
+  if (f.has_issues) {
+    // Details stay folded: only gross errors are shown (and spoken) right away as a short fix.
+    const more = document.createElement("details");
+    more.className = "fb-more";
+    more.innerHTML = `<summary>${quick ? "Падрабязней" : "ℹ️ Дробныя заўвагі"}</summary>`;
+    more.appendChild(box);
+    slot.appendChild(more);
+  } else slot.appendChild(box);
 }
 
 // "Repeat after me": compare what the recogniser heard with the target sentence word by word.
@@ -494,8 +599,13 @@ $("#micBtn").addEventListener("click", (e) => {
   e.currentTarget.blur(); // otherwise Space would also "click" the focused button and toggle twice
   toggleChatMic();
 });
-$("#sendBtn").addEventListener("click", () => sendUser($("#textInput").value));
-$("#textInput").addEventListener("keydown", (e) => { if (e.key === "Enter") sendUser($("#textInput").value); });
+function sendTyped() {
+  if (chat) finishChat(chat, false); // typed text replaces the dictation in progress
+  speechSynthesis.cancel();
+  sendUser($("#textInput").value);
+}
+$("#sendBtn").addEventListener("click", sendTyped);
+$("#textInput").addEventListener("keydown", (e) => { if (e.key === "Enter") sendTyped(); });
 document.addEventListener("keydown", (e) => {
   if (e.code !== "Space" || $("#view-lesson").classList.contains("hidden")) return;
   if (document.activeElement === $("#textInput")) return;

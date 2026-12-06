@@ -139,3 +139,10 @@ ins { color: var(--good); text-decoration: none; font-weight: 600; }
   .scenarios { grid-template-columns: repeat(2, 1fr); }
   .toast { bottom: 130px; }
 }
+
+.quickfix { margin-top: 6px; display: inline-block; background: var(--bad-soft); color: var(--ink); border-radius: 10px; padding: 6px 12px; font-weight: 600; }
+.fb-more { margin-top: 4px; }
+.fb-more > summary { cursor: pointer; color: var(--muted); font-size: .85rem; padding: 2px 4px; list-style: none; }
+.fb-more > summary::before { content: "▸ "; }
+.fb-more[open] > summary::before { content: "▾ "; }
+.hintbox { background: var(--warn-soft); border-radius: 12px; padding: 8px 12px; margin-bottom: 6px; font-size: 1.05rem; }
